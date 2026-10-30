@@ -70,6 +70,26 @@ var _ = ginkgo.Describe("Controller reconcile loop", func() {
 			}
 		})
 
+		// Quota calls use the pool directory, so CSI must not receive the host /dev.
+		ginkgo.It("Should keep host devices out of the CSI daemonset", func() {
+			_, _, cl := createDeployedCr(createLegacyStoragePoolCr())
+			ds := &appsv1.DaemonSet{}
+			err := cl.Get(context.TODO(), types.NamespacedName{
+				Name: fmt.Sprintf("%s-csi", MultiPurposeHostPathProvisionerName), Namespace: testNamespace,
+			}, ds)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			for _, volume := range ds.Spec.Template.Spec.Volumes {
+				if volume.HostPath != nil {
+					gomega.Expect(volume.HostPath.Path).NotTo(gomega.Equal("/dev"))
+				}
+			}
+			for _, container := range ds.Spec.Template.Spec.Containers {
+				for _, volumeMount := range container.VolumeMounts {
+					gomega.Expect(volumeMount.MountPath).NotTo(gomega.Equal("/dev"))
+				}
+			}
+		})
+
 		ginkgo.It("Should properly generate the datadir for legacy CR", func() {
 			_, _, cl := createDeployedCr(createLegacyCr())
 			// Now modify the daemonSet to something not desired.
