@@ -16,13 +16,106 @@ limitations under the License.
 package main
 
 import (
+	"errors"
 	"os"
+	"path/filepath"
+	"reflect"
 	"syscall"
+	"testing"
 
 	mount "github.com/moby/sys/mountinfo"
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
 )
+
+// Format only blank devices. Existing XFS needs no preparation, while ext4 uses tune2fs.
+func TestPrepareBlockDeviceFilesystemFindsTune2fs(t *testing.T) {
+	firstDir, binDir := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(firstDir, "tune2fs"), []byte("not executable"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "tune2fs"), []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$TUNE2FS_TEST_OUTPUT\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", firstDir+string(os.PathListSeparator)+binDir)
+	outputPath := filepath.Join(t.TempDir(), "arguments")
+	t.Setenv("TUNE2FS_TEST_OUTPUT", outputPath)
+	originalType := fsTypeCommand
+	t.Cleanup(func() { fsTypeCommand = originalType })
+	fsTypeCommand = func(string) ([]byte, error) { return []byte("ext4"), nil }
+	if err := prepareBlockDeviceFilesystem("/dev/pool with spaces"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := os.ReadFile(outputPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(out) != "-O\nproject,quota\n-Q\nprjquota\n/dev/pool with spaces\n" {
+		t.Fatalf("unexpected tune2fs arguments: %q", out)
+	}
+}
+
+func TestPrepareBlockDeviceFilesystem(t *testing.T) {
+	binDir := t.TempDir()
+	tune2fsPath := filepath.Join(binDir, "tune2fs")
+	if err := os.WriteFile(tune2fsPath, []byte("#!/bin/sh\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir)
+	for _, tc := range []struct {
+		name       string
+		fsType     string
+		fail       bool
+		wantFormat int
+		wantTune   int
+	}{
+		{name: "blank device", wantFormat: 1},
+		{name: "existing XFS", fsType: "xfs\n"},
+		{name: "existing ext4", fsType: "ext4\n", wantTune: 1},
+		{name: "format failure", fail: true, wantFormat: 1},
+		{name: "ext4 preparation failure", fsType: "ext4", fail: true, wantTune: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalType, originalCreate, originalRun := fsTypeCommand, createXfs, runQuotaCommand
+			t.Cleanup(func() { fsTypeCommand, createXfs, runQuotaCommand = originalType, originalCreate, originalRun })
+			const device = "/dev/test-pool"
+			failure := errors.New("preparation failed")
+			formats, tunes := 0, 0
+			fsTypeCommand = func(path string) ([]byte, error) {
+				if path != device {
+					t.Fatalf("device=%q, want %q", path, device)
+				}
+				return []byte(tc.fsType), nil
+			}
+			prepare := func(path string) ([]byte, error) {
+				if path != device {
+					t.Fatalf("device=%q, want %q", path, device)
+				}
+				if tc.fail {
+					return nil, failure
+				}
+				return nil, nil
+			}
+			createXfs = func(path string) ([]byte, error) { formats++; return prepare(path) }
+			runQuotaCommand = func(command string, args ...string) error {
+				wantArgs := []string{"-O", "project,quota", "-Q", "prjquota", device}
+				if command != tune2fsPath || !reflect.DeepEqual(args, wantArgs) {
+					t.Fatalf("command=%s args=%q, want %s %q", command, args, tune2fsPath, wantArgs)
+				}
+				tunes++
+				_, err := prepare(device)
+				return err
+			}
+			err := prepareBlockDeviceFilesystem(device)
+			if tc.fail && !errors.Is(err, failure) || !tc.fail && err != nil {
+				t.Fatalf("error=%v, want failure=%t", err, tc.fail)
+			}
+			if formats != tc.wantFormat || tunes != tc.wantTune {
+				t.Fatalf("format calls=%d tune2fs calls=%d, want %d and %d", formats, tunes, tc.wantFormat, tc.wantTune)
+			}
+		})
+	}
+}
 
 var _ = ginkgo.Describe("Mounter tests", func() {
 	ginkgo.Context("filterGlobalMounts", func() {

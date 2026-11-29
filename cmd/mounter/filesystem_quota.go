@@ -130,7 +130,7 @@ func quotaMountPlan(hostMounts []*mount.Info, sourceMount *mount.Info) ([]*mount
 	return hostMountPlan, nil
 }
 
-func runQuotaCommand(command string, args ...string) error {
+var runQuotaCommand = func(command string, args ...string) error {
 	log.V(3).Info("Running filesystem quota command", "command", command, "args", args)
 	out, err := exec.Command(command, args...).CombinedOutput()
 	if err != nil {
@@ -406,31 +406,38 @@ func matchesPoolDevice(deviceInfo *unix.Stat_t, source *mount.Info) bool {
 }
 
 // Check device identity, host tools, and namespace visibility before removing any mounts.
-func checkQuotaPrerequisites(hostPath, device string, sourceMount *mount.Info, hostMountPlan []*mount.Info, system filesystemQuotaOps) (uint64, error) {
+func checkQuotaPrerequisites(hostPath, device string, sourceMount *mount.Info, hostMountPlan []*mount.Info, system filesystemQuotaOps) (uint64, string, error) {
 	var deviceInfo unix.Stat_t
 	if err := system.stat(filepath.Join(hostPath, device), &deviceInfo); err != nil {
-		return 0, fmt.Errorf("failed to stat pool device %s: %w", device, err)
+		return 0, "", fmt.Errorf("failed to stat pool device %s: %w", device, err)
 	}
 	if !matchesPoolDevice(&deviceInfo, sourceMount) {
-		return 0, fmt.Errorf("mount source %s does not match pool block device", device)
+		return 0, "", fmt.Errorf("mount source %s does not match pool block device", device)
 	}
 	commands := []string{"/usr/bin/mount", "/usr/bin/umount", "/usr/bin/findmnt"}
-	if sourceMount.FSType == "ext4" {
-		commands = append(commands, "/usr/sbin/tune2fs")
-	}
 	log.V(3).Info("Checking quota tools in host namespace", "commands", commands)
 	for _, command := range commands {
 		if err := system.runHost("/usr/bin/test", "-x", command); err != nil {
-			return 0, err
+			return 0, "", err
+		}
+	}
+	var tune2fsPath string
+	if sourceMount.FSType == "ext4" {
+		var err error
+		tune2fsPath, err = findCommandPath("tune2fs", func(path string) error {
+			return system.runHost("/usr/bin/test", "-f", path, "-a", "-x", path)
+		})
+		if err != nil {
+			return 0, "", fmt.Errorf("failed to find tune2fs on host: %w", err)
 		}
 	}
 	// The host command must see the same mountpoints as the mount table we saved.
-	for _, info := range hostMountPlan {
-		if err := system.runHost("/usr/bin/findmnt", "--mountpoint", info.Mountpoint, "--noheadings", "--output", "TARGET"); err != nil {
-			return 0, fmt.Errorf("host command cannot see planned mount %s: %w", info.Mountpoint, err)
+	for _, mountInfo := range hostMountPlan {
+		if err := system.runHost("/usr/bin/findmnt", "--mountpoint", mountInfo.Mountpoint, "--noheadings", "--output", "TARGET"); err != nil {
+			return 0, "", fmt.Errorf("host command cannot see planned mount %s: %w", mountInfo.Mountpoint, err)
 		}
 	}
-	return uint64(deviceInfo.Rdev), nil
+	return uint64(deviceInfo.Rdev), tune2fsPath, nil
 }
 
 // Save the container source and nested binds, then prevent their unmounts from
@@ -506,7 +513,7 @@ func restoreContainerQuotaMounts(unmountedMounts []*mount.Info, hostFilesystemPa
 }
 
 // Enable filesystem features only after every namespace has released the device.
-func prepareQuotaDevice(hostPath, device string, sourceMount *mount.Info, expectedDevice uint64, system filesystemQuotaOps) error {
+func prepareQuotaDevice(hostPath, device, tune2fsPath string, sourceMount *mount.Info, expectedDevice uint64, system filesystemQuotaOps) error {
 	if err := system.checkUnmounted(); err != nil {
 		return err
 	}
@@ -517,7 +524,7 @@ func prepareQuotaDevice(hostPath, device string, sourceMount *mount.Info, expect
 	}
 	if sourceMount.FSType == "ext4" {
 		log.Info("Enabling ext4 project and quota features on unmounted device", "device", device)
-		return system.runHost("/usr/sbin/tune2fs", "-O", "project,quota", "-Q", "prjquota", device)
+		return tune2fsCommand(tune2fsPath, device, system.runHost)
 	}
 	// XFS initializes quota accounting on the next full mount with prjquota.
 	log.Info("XFS device is ready to mount with project quota accounting", "device", device)
@@ -589,7 +596,7 @@ func enableFilesystemPoolQuotaWithOps(sourcePath, hostPath string, sourceMount *
 	for i, info := range hostMountPlan {
 		logger.Info("Saved host pool mount", "restoreOrder", i, "target", info.Mountpoint, "filesystemRoot", info.Root, "options", info.Options, "superOptions", info.VFSOptions, "propagation", info.Optional)
 	}
-	deviceNumber, err := checkQuotaPrerequisites(hostPath, device, sourceMount, hostMountPlan, system)
+	deviceNumber, tune2fsPath, err := checkQuotaPrerequisites(hostPath, device, sourceMount, hostMountPlan, system)
 	if err != nil {
 		return err
 	}
@@ -610,7 +617,7 @@ func enableFilesystemPoolQuotaWithOps(sourcePath, hostPath string, sourceMount *
 	}
 	// This call restores host mounts before returning, so container restoration can use them.
 	if err := withQuotaMountsDetached(hostMountPlan, device, system.runHost, func() error {
-		return prepareQuotaDevice(hostPath, device, sourceMount, deviceNumber, system)
+		return prepareQuotaDevice(hostPath, device, tune2fsPath, sourceMount, deviceNumber, system)
 	}); err != nil {
 		return err
 	}
