@@ -178,24 +178,26 @@ func main() {
 		for !unmountPath(targetPath, hostPath) {
 			time.Sleep(time.Second)
 		}
-	} else {
-		i := 0
-		for {
-			isBlock, err := isBlockDevice(sourcePath)
-			if err != nil {
-				panic(err)
-			}
+		// Exit only after unmounting is confirmed; never enter the mounting loop.
+		return
+	}
 
-			if !isBlock {
-				mountFileSystemVolume(sourcePath, targetPath, hostPath)
-			} else {
-				mountBlockVolume(sourcePath, targetPath, hostPath)
-			}
-			time.Sleep(time.Second)
-			i++
-			if i%100 == 0 {
-				log.Info("Slept 100 seconds")
-			}
+	i := 0
+	for {
+		isBlock, err := isBlockDevice(sourcePath)
+		if err != nil {
+			panic(err)
+		}
+
+		if !isBlock {
+			mountFileSystemVolume(sourcePath, targetPath, hostPath)
+		} else {
+			mountBlockVolume(sourcePath, targetPath, hostPath)
+		}
+		time.Sleep(time.Second)
+		i++
+		if i%100 == 0 {
+			log.Info("Slept 100 seconds")
 		}
 	}
 }
@@ -212,51 +214,37 @@ func unmountPath(targetPath, hostPath string) bool {
 		}
 	}()
 
-	// findmnt -T reports the mount containing targetPath, even when the target
-	// itself is not a mountpoint. A lookup error means we cannot safely confirm
-	// that unmounting is complete, so let the caller retry.
-	mounts, err := lookupFindmntInfoByVolume(targetPath)
-	if err != nil {
-		log.Error(err, "failed to determine whether target is mounted", "path", targetPath)
-		return false
-	}
-	if len(mounts) != 1 {
-		log.Error(fmt.Errorf("expected one mount entry, got %d", len(mounts)),
-			"unable to determine whether target is mounted", "path", targetPath)
-		return false
-	}
-	// Only an entry whose mountpoint exactly matches targetPath means this
-	// volume is still mounted. If findmnt returned a parent mount instead, the
-	// target has already been unmounted.
-	if filepath.Clean(mounts[0].Target) != filepath.Clean(targetPath) {
-		return true
-	}
+	return unmountTargetLayers(targetPath)
+}
 
-	log.Info("attempting to unmount target path", "targetPath", targetPath)
-	out, err := unmountPathCommand(targetPath)
-	if err != nil {
-		log.Error(err, "failed to unmount target", "path", targetPath)
-		log.Info("Output", "out", string(out))
-		return false
-	}
+// Remove every mount stacked at targetPath. A failed lookup or unmount lets
+// the caller retry; a parent mount means the target is fully unmounted.
+func unmountTargetLayers(targetPath string) bool {
+	for {
+		// findmnt -T returns the containing filesystem even after the target is unmounted.
+		mounts, err := lookupFindmntInfoByVolume(targetPath)
+		if err != nil {
+			log.Error(err, "failed to determine whether target is mounted", "path", targetPath)
+			return false
+		}
+		if len(mounts) != 1 {
+			log.Error(fmt.Errorf("expected one mount entry, got %d", len(mounts)),
+				"unable to determine whether target is mounted", "path", targetPath)
+			return false
+		}
+		if filepath.Clean(mounts[0].Target) != filepath.Clean(targetPath) {
+			log.Info("Target is fully unmounted", "targetPath", targetPath)
+			return true
+		}
 
-	// A successful umount may expose another mount stacked at the same target.
-	// Confirm the target is gone before reporting completion.
-	mounts, err = lookupFindmntInfoByVolume(targetPath)
-	if err != nil {
-		log.Error(err, "failed to verify target is unmounted", "path", targetPath)
-		return false
+		log.Info("Attempting to unmount target layer", "targetPath", targetPath)
+		out, err := unmountPathCommand(targetPath)
+		if err != nil {
+			log.Error(err, "failed to unmount target", "path", targetPath, "output", string(out))
+			return false
+		}
+		// The next lookup checks whether another layer was exposed at this same path.
 	}
-	if len(mounts) != 1 {
-		log.Error(fmt.Errorf("expected one mount entry, got %d", len(mounts)),
-			"unable to verify target is unmounted", "path", targetPath)
-		return false
-	}
-	if filepath.Clean(mounts[0].Target) == filepath.Clean(targetPath) {
-		log.Info("Target remains mounted after unmount; retrying", "targetPath", targetPath)
-		return false
-	}
-	return true
 }
 
 func mountFileSystemVolume(sourcePath, targetPath, hostPath string) {
