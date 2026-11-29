@@ -242,6 +242,7 @@ type filesystemQuotaFake struct {
 	rootPropagation      string
 	sameNamespace        bool
 	failIsolation        bool
+	tune2fsPath          string
 }
 
 func newFilesystemQuotaFake(fsType string) *filesystemQuotaFake {
@@ -250,7 +251,7 @@ func newFilesystemQuotaFake(fsType string) *filesystemQuotaFake {
 	source.ID, source.Parent = 2, 1
 	root := quotaTestMount("/staging", "/")
 	root.FSType = fsType
-	return &filesystemQuotaFake{source: source, hostMount: root, localMounts: []*mount.Info{source}, mounted: true}
+	return &filesystemQuotaFake{source: source, hostMount: root, localMounts: []*mount.Info{source}, mounted: true, tune2fsPath: "/usr/sbin/tune2fs"}
 }
 
 func (f *filesystemQuotaFake) ops() filesystemQuotaOps {
@@ -299,6 +300,9 @@ func (f *filesystemQuotaFake) ops() filesystemQuotaOps {
 				if f.failTool {
 					return errors.New("tool missing")
 				}
+				if len(args) > 1 && args[0] == "-f" && args[1] != f.tune2fsPath {
+					return os.ErrNotExist
+				}
 			case "/usr/bin/findmnt":
 				if f.failHostMountView {
 					return errors.New("mount not visible")
@@ -308,7 +312,7 @@ func (f *filesystemQuotaFake) ops() filesystemQuotaOps {
 					return errors.New("device busy")
 				}
 				f.mounted = false
-			case "/usr/sbin/tune2fs":
+			case f.tune2fsPath:
 				if f.mounted {
 					return errors.New("tune2fs called on mounted device")
 				}
@@ -781,6 +785,34 @@ func TestHostQuotaCommandUsesHostProcessRoot(t *testing.T) {
 			}
 			if !errors.Is(err, sentinel) {
 				t.Fatalf("command failure must reach the caller: %v", err)
+			}
+		})
+	}
+}
+
+func TestFilesystemQuotaFindsHostTune2fs(t *testing.T) {
+	t.Setenv("PATH", "/container-tools:/opt/host-tools")
+	for _, commandPath := range []string{"/usr/sbin/tune2fs", "/usr/bin/tune2fs", "/sbin/tune2fs", "/bin/tune2fs", "/opt/host-tools/tune2fs", ""} {
+		t.Run(commandPath, func(t *testing.T) {
+			f := newFilesystemQuotaFake("ext4")
+			f.tune2fsPath = commandPath
+			err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.source, f.ops())
+			joined := strings.Join(f.events, "\n")
+			if commandPath == "" {
+				if err == nil || !strings.Contains(err.Error(), "cannot find executable \"tune2fs\"") {
+					t.Fatalf("expected a missing executable error, got %v", err)
+				}
+				if strings.Contains(joined, "host: /usr/bin/umount ") || strings.Contains(joined, "local: /usr/bin/umount ") || !f.mounted || !f.unlocked {
+					t.Fatalf("missing tune2fs must leave mounts untouched and release the lock:\n%s", joined)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "host: " + commandPath + " -O project,quota -Q prjquota /dev/rbd0"
+			if !strings.Contains(joined, want) {
+				t.Fatalf("expected the discovered host executable %q to run:\n%s", commandPath, joined)
 			}
 		})
 	}

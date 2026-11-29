@@ -34,9 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
-const (
-	rhcosPrefix = "/ostree/deploy/rhcos"
-)
+const rhcosPrefix = "/ostree/deploy/rhcos"
 
 var (
 	log = logf.Log.WithName("mounter")
@@ -55,10 +53,9 @@ var (
 		return exec.Command("/usr/bin/mount", "-o", "bind", source, target).CombinedOutput()
 	}
 
-	mountDeviceCommand = func(source, target string) ([]byte, error) {
-		// prjquota turns on project quotas for this filesystem. XFS and ext4 use the same option name.
-		// tune2fs for ext4 still belongs in mountBlockVolume, before this mount, not in the CSI driver.
-		return exec.Command("/usr/bin/mount", "-o", "prjquota", source, target).CombinedOutput()
+	mountDeviceCommandWithFlags = func(source, target string, flags ...string) ([]byte, error) {
+		args := append(flags, source, target)
+		return exec.Command("/usr/bin/mount", args...).CombinedOutput()
 	}
 
 	unmountPathCommand = func(target string) ([]byte, error) {
@@ -77,10 +74,34 @@ var (
 		return exec.Command("/usr/sbin/mkfs.xfs", source).CombinedOutput()
 	}
 
-	enableExt4ProjectQuota = func(source string) ([]byte, error) {
-		return exec.Command("/usr/bin/tune2fs", "-Q", "prjquota", source).CombinedOutput()
+	// Both pool modes enable the same ext4 features. The caller supplies the
+	// resolved executable and runner for its host execution environment.
+	tune2fsCommand = func(tune2fsPath, source string, run func(string, ...string) error) error {
+		return run(tune2fsPath, "-O", "project,quota", "-Q", "prjquota", source)
 	}
 )
+
+// Search PATH and standard system directories, including sbin when the
+// container's restricted PATH is inherited after entering the host root.
+// The caller checks executability in the namespace where the command will run.
+func findCommandPath(command string, checkExecutable func(string) error) (string, error) {
+	directories := append(filepath.SplitList(os.Getenv("PATH")), "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
+	seen := map[string]bool{}
+	for _, directory := range directories {
+		if !filepath.IsAbs(directory) {
+			continue
+		}
+		path := filepath.Join(directory, command)
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		if err := checkExecutable(path); err == nil {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("cannot find executable %q in PATH or standard system directories", command)
+}
 
 // DeviceInfo returns device information returned by lsblk
 type DeviceInfo struct {
@@ -269,6 +290,8 @@ func mountFileSystemVolume(sourcePath, targetPath, hostPath string) {
 		return
 	}
 
+	// The backing CSI driver mounts the pool PVC under kubelet's directory.
+	// Expose it at the configured node pool path that HPP CSI accesses via hostPath.
 	bindMountPathOnHost(sourceMount, sourceInfo, targetPath, hostPath)
 }
 
@@ -301,7 +324,7 @@ func mountBlockVolume(sourcePath, targetPath, hostPath string) {
 }
 
 // prepareBlockDeviceFilesystem detects or creates the filesystem on devicePath
-// and enables ext4 project quotas before the device is mounted.
+// and prepares ext4 for project quotas before the device is mounted.
 func prepareBlockDeviceFilesystem(devicePath string) error {
 	// Check if a filesystem already exists on the device.
 	out, err := fsTypeCommand(devicePath)
@@ -317,16 +340,26 @@ func prepareBlockDeviceFilesystem(devicePath string) error {
 			return fmt.Errorf("failed to create XFS filesystem on %s: %w (output: %q)", devicePath, err, out)
 		}
 		log.Info("Created XFS filesystem", "output", string(out))
-		fsType = "xfs"
+		return nil
 	}
 
-	// tune2fs needs the block device, so enable ext4 project quotas before mount.
-	if fsType == "ext4" {
-		out, err := enableExt4ProjectQuota(devicePath)
+	switch fsType {
+	case "xfs":
+		// Existing XFS needs no on-disk preparation; the caller mounts it with prjquota.
+		log.Info("Existing XFS filesystem is ready for quota-enabled mount", "devicePath", devicePath)
+	case "ext4":
+		// Prepare ext4 quota support on the block device before mounting.
+		tune2fsPath, err := findCommandPath("tune2fs", func(path string) error {
+			_, err := exec.LookPath(path)
+			return err
+		})
 		if err != nil {
-			return fmt.Errorf("failed to enable ext4 project quotas on %s: %w (output: %q)", devicePath, err, out)
+			return err
 		}
-		log.Info("Enabled ext4 project quotas", "devicePath", devicePath, "output", string(out))
+		if err := tune2fsCommand(tune2fsPath, devicePath, runQuotaCommand); err != nil {
+			return fmt.Errorf("failed to prepare ext4 for project quotas on %s: %w", devicePath, err)
+		}
+		log.Info("Prepared ext4 for project quotas", "devicePath", devicePath)
 	}
 	return nil
 }
@@ -469,7 +502,8 @@ func mountIfNotMounted(targetPath, hostPath, hostMountPath string) {
 			if err := prepareBlockDeviceFilesystem(hostMountPath); err != nil {
 				panic(err)
 			}
-			out, err := mountDeviceCommand(hostMountPath, targetPath)
+			// Block pools enable project quotas explicitly; the command helper adds no defaults.
+			out, err := mountDeviceCommandWithFlags(hostMountPath, targetPath, "-o", "prjquota")
 			if err != nil {
 				log.Error(err, "failed to mount device to path on host.")
 			}
