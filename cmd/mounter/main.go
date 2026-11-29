@@ -290,7 +290,6 @@ func mountBlockVolume(sourcePath, targetPath, hostPath string) {
 		panic(err)
 	}
 	if len(deviceInfos) > 1 {
-		log.Info("Multiple device infos found, panicking")
 		panic(fmt.Errorf("Multiple device infos found"))
 	} else if len(deviceInfos) == 0 {
 		log.Info("No device info found")
