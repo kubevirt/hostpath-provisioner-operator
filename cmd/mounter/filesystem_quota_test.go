@@ -152,16 +152,16 @@ func TestQuotaMountRestoreFailure(t *testing.T) {
 func TestQuotaHostMountRestoresUpstreamPropagationBeforeSharing(t *testing.T) {
 	root := quotaTestMount("/stage", "/")
 	root.Optional = "shared:726 master:100"
-	var propagationFlags []string
+	var propagationCalls [][]string
 	err := withQuotaMountsDetached([]*mount.Info{root}, "/dev/rbd0", func(command string, args ...string) error {
 		if command == "/usr/bin/mount" && strings.HasPrefix(args[0], "--make-") {
-			propagationFlags = append(propagationFlags, args[0])
+			propagationCalls = append(propagationCalls, append([]string(nil), args...))
 		}
 		return nil
 	}, func() error { return nil })
-	want := []string{"--make-slave", "--make-shared"}
-	if err != nil || !reflect.DeepEqual(propagationFlags, want) {
-		t.Fatalf("host propagation flags = %v, want %v; error = %v", propagationFlags, want, err)
+	want := [][]string{{"--make-slave", "--make-shared", "/stage"}}
+	if err != nil || !reflect.DeepEqual(propagationCalls, want) {
+		t.Fatalf("host propagation calls = %v, want %v; error = %v", propagationCalls, want, err)
 	}
 }
 
@@ -665,7 +665,7 @@ func TestQuotaUnmountParents(t *testing.T) {
 	}
 }
 
-// Restore upstream propagation before downstream sharing, and retain private mount behavior.
+// Use one command for every propagation mode, with ordered flags and the mountpoint last.
 func TestRestoreQuotaPropagation(t *testing.T) {
 	for _, tc := range []struct {
 		options string
@@ -679,11 +679,30 @@ func TestRestoreQuotaPropagation(t *testing.T) {
 	} {
 		t.Run(tc.options, func(t *testing.T) {
 			var got []string
-			err := restoreQuotaPropagation(&mount.Info{Mountpoint: "/source", Optional: tc.options}, func(command string, args ...string) error { got = append(got, args[0]); return nil })
-			if err != nil || !reflect.DeepEqual(got, tc.flags) {
-				t.Fatalf("flags=%v, want %v; error=%v", got, tc.flags, err)
+			calls := 0
+			err := restoreQuotaPropagation(&mount.Info{Mountpoint: "/source", Optional: tc.options}, func(command string, args ...string) error {
+				calls++
+				if command != "/usr/bin/mount" {
+					t.Errorf("command=%q, want /usr/bin/mount", command)
+				}
+				got = append([]string(nil), args...)
+				return nil
+			})
+			want := append(tc.flags, "/source")
+			if err != nil || calls != 1 || !reflect.DeepEqual(got, want) {
+				t.Fatalf("calls=%d args=%v, want one call with %v; error=%v", calls, got, want, err)
 			}
 		})
+	}
+}
+
+// A failed propagation command must reach the caller without being swallowed.
+func TestRestoreQuotaPropagationFailure(t *testing.T) {
+	want := errors.New("mount failed")
+	err := restoreQuotaPropagation(&mount.Info{Mountpoint: "/source", Optional: "shared:726 master:100"},
+		func(string, ...string) error { return want })
+	if !errors.Is(err, want) {
+		t.Fatalf("error=%v, want %v", err, want)
 	}
 }
 
