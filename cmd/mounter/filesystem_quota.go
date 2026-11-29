@@ -348,13 +348,10 @@ func restoreQuotaPropagation(info *mount.Info, run func(string, ...string) error
 	if len(flags) == 0 {
 		flags = append(flags, "--make-private")
 	}
-	for _, flag := range flags {
-		log.V(3).Info("Restoring mount propagation", "target", info.Mountpoint, "flag", flag)
-		if err := run("/usr/bin/mount", flag, info.Mountpoint); err != nil {
-			return err
-		}
-	}
-	return nil
+	// util-linux applies these propagation changes in order within one command.
+	log.V(3).Info("Restoring mount propagation", "target", info.Mountpoint, "flags", flags)
+	args := append(flags, info.Mountpoint)
+	return run("/usr/bin/mount", args...)
 }
 
 func lockFilesystemQuotaSetup(hostPath string, source *mount.Info) (func(), error) {
