@@ -35,14 +35,14 @@ func quotaTestMount(path, root string) *mount.Info {
 
 // Check that parents are restored before children and unsafe mount layouts are rejected.
 func TestQuotaMountPlan(t *testing.T) {
-	root := quotaTestMount("/staging", "/")
-	parent := quotaTestMount("/pool", "/volumes")
-	child := quotaTestMount("/pool/nested", "/volumes/nested")
-	plan, err := quotaMountPlan([]*mount.Info{child, parent, root}, root)
+	rootMountInfo := quotaTestMount("/staging", "/")
+	parentMountInfo := quotaTestMount("/pool", "/volumes")
+	childMountInfo := quotaTestMount("/pool/nested", "/volumes/nested")
+	plan, err := quotaMountPlan([]*mount.Info{childMountInfo, parentMountInfo, rootMountInfo}, rootMountInfo)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(plan, []*mount.Info{root, parent, child}) {
+	if !reflect.DeepEqual(plan, []*mount.Info{rootMountInfo, parentMountInfo, childMountInfo}) {
 		t.Fatalf("expected filesystem root, parent bind, child bind; got %v", plan)
 	}
 
@@ -53,15 +53,91 @@ func TestQuotaMountPlan(t *testing.T) {
 		// Never prepare quotas by unmounting the node root filesystem.
 		{"node root", []*mount.Info{quotaTestMount("/", "/")}},
 		// Two mounts at the same path cannot be restored safely by this plan.
-		{"stacked mounts", []*mount.Info{root, root}},
+		{"stacked mounts", []*mount.Info{rootMountInfo, rootMountInfo}},
 		// A subdirectory bind alone is insufficient to rebuild the filesystem mount.
-		{"no filesystem root", []*mount.Info{parent}},
+		{"no filesystem root", []*mount.Info{parentMountInfo}},
 		// Reject nested storage that belongs to a different filesystem.
-		{"foreign nested mount", []*mount.Info{root, parent, {Mountpoint: "/pool/tmp", Major: 0, Minor: 55}}},
+		{"foreign nested mount", []*mount.Info{rootMountInfo, parentMountInfo, {Mountpoint: "/pool/tmp", Major: 0, Minor: 55}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := quotaMountPlan(tc.mounts, root); err == nil {
+			if _, err := quotaMountPlan(tc.mounts, rootMountInfo); err == nil {
 				t.Fatal("expected an unsafe mount layout to be rejected")
+			}
+		})
+	}
+}
+
+// Choose CSI staging even when the target or kubelet path has a shorter name.
+func TestQuotaMountPlanPrefersCSIStaging(t *testing.T) {
+	for _, tc := range []struct {
+		name, path, root string
+		wantStaging      bool
+	}{
+		{"Ceph staging", "/var/lib/kubelet/plugins/kubernetes.io/csi/rook-ceph.rbd.csi.ceph.com/hash/globalmount/volume", "/", true},
+		{"generic CSI staging", "/var/lib/kubelet/plugins/kubernetes.io/csi/driver/hash/globalmount", "/", true},
+		{"custom kubelet directory", "/custom/kubelet/plugins/kubernetes.io/csi/driver/hash/globalmount", "/", true},
+		{"unrelated globalmount directory", "/pool-backup/globalmount", "/", false},
+		{"similar path name", "/var/lib/kubelet/plugins/kubernetes.io/csi/driver/hash/globalmount-backup", "/", false},
+		{"staging subdirectory bind", "/var/lib/kubelet/plugins/kubernetes.io/csi/driver/hash/globalmount", "/subdirectory", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			targetMountInfo := quotaTestMount("/pool", "/")
+			kubeletMountInfo := quotaTestMount("/var/lib/kubelet/pods/pod/volumes/kubernetes.io~csi/pv/mount", "/")
+			stagingMountInfo := quotaTestMount(tc.path, tc.root)
+			plan, err := quotaMountPlan([]*mount.Info{kubeletMountInfo, targetMountInfo, stagingMountInfo}, targetMountInfo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantMountInfo := targetMountInfo
+			if tc.wantStaging {
+				wantMountInfo = stagingMountInfo
+			}
+			if plan[0] != wantMountInfo || len(plan) != 3 {
+				t.Fatalf("first mount=%s, count=%d; want %s and all three saved mounts", plan[0].Mountpoint, len(plan), wantMountInfo.Mountpoint)
+			}
+		})
+	}
+}
+
+// Save the correct staging mount, even when quotas are already enabled.
+// Do not guess if two staging mounts match the same pool.
+func TestFindCSIStagingMount(t *testing.T) {
+	for _, change := range []string{"", "other device", "other filesystem", "subdirectory", "missing", "ambiguous"} {
+		t.Run(change, func(t *testing.T) {
+			sourceMountInfo := quotaTestMount("/source", "/")
+			stagingMountInfo := quotaTestMount("/var/lib/kubelet/plugins/kubernetes.io/csi/driver/hash/globalmount/volume", "/")
+			stagingMountInfo.VFSOptions += ",prjquota"
+			mounts := []*mount.Info{quotaTestMount("/var/hpvolumes/csi", "/"), stagingMountInfo}
+			switch change {
+			case "other device":
+				stagingMountInfo.Minor++
+			case "other filesystem":
+				stagingMountInfo.FSType = "xfs"
+			case "subdirectory":
+				stagingMountInfo.Root = "/directory"
+			case "missing":
+				mounts = mounts[:1]
+			case "ambiguous":
+				mounts = append(mounts, stagingMountInfo)
+			}
+			savedMountInfo, err := findCSIStagingMount(mounts, sourceMountInfo)
+			if change == "ambiguous" {
+				if err == nil {
+					t.Fatal("must reject multiple staging mounts")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if change != "" {
+				if savedMountInfo != nil {
+					t.Fatalf("must not select staging after %s", change)
+				}
+				return
+			}
+			if savedMountInfo != stagingMountInfo {
+				t.Fatalf("selected staging=%+v, want original mount %+v", savedMountInfo, stagingMountInfo)
 			}
 		})
 	}
@@ -131,9 +207,9 @@ func TestQuotaMountTransaction(t *testing.T) {
 
 // Do not recreate bind mounts when their backing filesystem could not be restored.
 func TestQuotaMountRestoreFailure(t *testing.T) {
-	root := quotaTestMount("/stage", "/")
+	rootMountInfo := quotaTestMount("/stage", "/")
 	var binds int
-	err := withQuotaMountsDetached([]*mount.Info{root, quotaTestMount("/pool", "/")}, "/dev/rbd0", func(command string, args ...string) error {
+	err := withQuotaMountsDetached([]*mount.Info{rootMountInfo, quotaTestMount("/pool", "/")}, "/dev/rbd0", func(command string, args ...string) error {
 		if command == "/usr/bin/mount" && args[0] == "-t" {
 			return errors.New("mount failed")
 		}
@@ -150,10 +226,10 @@ func TestQuotaMountRestoreFailure(t *testing.T) {
 // Host mounts use the same propagation restoration as container binds.
 // A mount must regain its upstream relationship before sharing is enabled downstream.
 func TestQuotaHostMountRestoresUpstreamPropagationBeforeSharing(t *testing.T) {
-	root := quotaTestMount("/stage", "/")
-	root.Optional = "shared:726 master:100"
+	rootMountInfo := quotaTestMount("/stage", "/")
+	rootMountInfo.Optional = "shared:726 master:100"
 	var propagationCalls [][]string
-	err := withQuotaMountsDetached([]*mount.Info{root}, "/dev/rbd0", func(command string, args ...string) error {
+	err := withQuotaMountsDetached([]*mount.Info{rootMountInfo}, "/dev/rbd0", func(command string, args ...string) error {
 		if command == "/usr/bin/mount" && strings.HasPrefix(args[0], "--make-") {
 			propagationCalls = append(propagationCalls, append([]string(nil), args...))
 		}
@@ -203,9 +279,9 @@ func TestQuotaDeviceUnmountedChecksOtherNamespaces(t *testing.T) {
 
 // Keep existing mount settings while enabling quotas, and preserve the original flags for rollback.
 func TestQuotaMountOptionsPreserveExistingSettings(t *testing.T) {
-	info := quotaTestMount("/stage", "/")
-	info.VFSOptions += ",noquota"
-	options := quotaMountOptions(info, true)
+	mountInfo := quotaTestMount("/stage", "/")
+	mountInfo.VFSOptions += ",noquota"
+	options := quotaMountOptions(mountInfo, true)
 	for _, want := range []string{"rw", "relatime", "stripe=1024", "prjquota"} {
 		if !strings.Contains(","+options+",", ","+want+",") {
 			t.Errorf("missing %s in %s", want, options)
@@ -214,15 +290,15 @@ func TestQuotaMountOptionsPreserveExistingSettings(t *testing.T) {
 	if strings.Contains(options, "noquota") {
 		t.Errorf("conflicting quota options: %s", options)
 	}
-	if !strings.Contains(quotaMountOptions(info, false), "noquota") {
+	if !strings.Contains(quotaMountOptions(mountInfo, false), "noquota") {
 		t.Fatal("rollback must preserve the original quota settings")
 	}
 }
 
 // This fake records both namespaces without executing mount or tune2fs.
 type filesystemQuotaFake struct {
-	source               *mount.Info
-	hostMount            *mount.Info
+	sourceMountInfo      *mount.Info
+	hostMountInfo        *mount.Info
 	localMounts          []*mount.Info
 	events               []string
 	failTool             bool
@@ -246,30 +322,31 @@ type filesystemQuotaFake struct {
 }
 
 func newFilesystemQuotaFake(fsType string) *filesystemQuotaFake {
-	source := quotaTestMount("/source", "/")
-	source.FSType = fsType
-	source.ID, source.Parent = 2, 1
-	root := quotaTestMount("/staging", "/")
-	root.FSType = fsType
-	return &filesystemQuotaFake{source: source, hostMount: root, localMounts: []*mount.Info{source}, mounted: true, tune2fsPath: "/usr/sbin/tune2fs"}
+	sourceMountInfo := quotaTestMount("/source", "/")
+	sourceMountInfo.FSType = fsType
+	sourceMountInfo.ID, sourceMountInfo.Parent = 2, 1
+	rootMountInfo := quotaTestMount("/staging", "/")
+	rootMountInfo.FSType = fsType
+	return &filesystemQuotaFake{sourceMountInfo: sourceMountInfo, hostMountInfo: rootMountInfo, localMounts: []*mount.Info{sourceMountInfo}, mounted: true, tune2fsPath: "/usr/sbin/tune2fs"}
 }
 
-func (f *filesystemQuotaFake) ops() filesystemQuotaOps {
-	return filesystemQuotaOps{
+func (f *filesystemQuotaFake) ops() filesystemMountOps {
+	return filesystemMountOps{
 		readMounts: func(path string) ([]*mount.Info, error) {
 			if path == "/proc/self/mountinfo" {
-				containerRoot := &mount.Info{ID: 1, Parent: 1, Mountpoint: "/", Root: "/", Major: 0, Minor: 99, Optional: f.rootPropagation}
-				return append([]*mount.Info{containerRoot}, f.localMounts...), nil
+				containerRootMountInfo := &mount.Info{ID: 1, Parent: 1, Mountpoint: "/", Root: "/", Major: 0, Minor: 99, Optional: f.rootPropagation}
+				return append([]*mount.Info{containerRootMountInfo}, f.localMounts...), nil
 			}
 			if path != "/host/proc/1/mountinfo" {
 				return nil, fmt.Errorf("unexpected mount table %s", path)
 			}
 			f.reads++
-			root := *f.hostMount
+			rootMountInfo := *f.hostMountInfo
 			if f.quotaMounted && !f.failVerify {
-				root.VFSOptions += ",prjquota"
+				// Pretend the mount succeeded with prjquota instead of noquota.
+				rootMountInfo.VFSOptions = strings.ReplaceAll(rootMountInfo.VFSOptions, ",noquota", "") + ",prjquota"
 			}
-			return []*mount.Info{&root}, nil
+			return []*mount.Info{&rootMountInfo}, nil
 		},
 		stat: func(path string, st *unix.Stat_t) error {
 			if path == "/proc/self/ns/mnt" || path == "/host/proc/1/ns/mnt" {
@@ -360,7 +437,7 @@ func TestEnableFilesystemPoolQuota(t *testing.T) {
 	for _, fsType := range []string{"ext4", "xfs"} {
 		t.Run(fsType, func(t *testing.T) {
 			f := newFilesystemQuotaFake(fsType)
-			if err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.source, f.ops()); err != nil {
+			if err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.sourceMountInfo, f.ops()); err != nil {
 				t.Fatal(err)
 			}
 			if !f.locked || !f.unlocked || !f.mounted || !f.quotaMounted {
@@ -386,13 +463,117 @@ func TestEnableFilesystemPoolQuota(t *testing.T) {
 				t.Fatalf("ext4 preparation must occur offline before mount:\n%s", joined)
 			}
 			// Simulate the next mounter iteration: enabled quotas must not trigger another unmount.
-			f.source.VFSOptions += ",prjquota"
+			f.sourceMountInfo.VFSOptions += ",prjquota"
 			f.events = nil
-			if err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.source, f.ops()); err != nil {
+			if err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.sourceMountInfo, f.ops()); err != nil {
 				t.Fatal(err)
 			}
 			if len(f.events) != 0 {
 				t.Fatalf("already enabled quota changed mounts: %v", f.events)
+			}
+		})
+	}
+}
+
+// Resolve the host executable before unmounting, even when it is absent from
+// the container filesystem or only available outside the inherited PATH.
+func TestFilesystemQuotaFindsHostTune2fs(t *testing.T) {
+	t.Setenv("PATH", "/container-tools:/opt/host-tools")
+	for _, commandPath := range []string{"/usr/sbin/tune2fs", "/usr/bin/tune2fs", "/sbin/tune2fs", "/bin/tune2fs", "/opt/host-tools/tune2fs", ""} {
+		t.Run(commandPath, func(t *testing.T) {
+			f := newFilesystemQuotaFake("ext4")
+			f.tune2fsPath = commandPath
+			err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.sourceMountInfo, f.ops())
+			joined := strings.Join(f.events, "\n")
+			if commandPath == "" {
+				if err == nil || !strings.Contains(err.Error(), "cannot find executable \"tune2fs\"") {
+					t.Fatalf("expected a missing executable error, got %v", err)
+				}
+				if strings.Contains(joined, "host: /usr/bin/umount ") || strings.Contains(joined, "local: /usr/bin/umount ") || !f.mounted || !f.unlocked {
+					t.Fatalf("missing tune2fs must leave mounts untouched and release the lock:\n%s", joined)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "host: " + commandPath + " -O project,quota -Q prjquota /dev/rbd0"
+			if !strings.Contains(joined, want) {
+				t.Fatalf("expected the discovered host executable %q to run:\n%s", commandPath, joined)
+			}
+		})
+	}
+}
+
+// Check that the disk is mounted at staging with its saved settings first.
+// The kubelet binds and /source must come back after staging is ready.
+func TestFilesystemQuotaRestoresDeviceAtCSIStaging(t *testing.T) {
+	for _, fsType := range []string{"ext4", "xfs"} {
+		t.Run(fsType, func(t *testing.T) {
+			f := newFilesystemQuotaFake(fsType)
+			stagingMountInfo := f.hostMountInfo
+			stagingMountInfo.Mountpoint = "/var/lib/kubelet/plugins/kubernetes.io/csi/driver/hash/globalmount/volume"
+			stagingMountInfo.Source = rhcosPrefix + "/dev/rbd0"
+			stagingMountInfo.Options, stagingMountInfo.VFSOptions, stagingMountInfo.Optional = "rw,nosuid,nodev", "rw,noquota,stripe=1024", "shared:726"
+			kubeletMountInfo := quotaTestMount("/var/lib/kubelet/pods/pod/volumes/kubernetes.io~csi/pv/mount", "/")
+			targetMountInfo := quotaTestMount("/var/hpvolumes/csi", "/")
+			kubeletMountInfo.FSType, targetMountInfo.FSType = fsType, fsType
+			system := f.ops()
+			readMounts := system.readMounts
+			system.readMounts = func(path string) ([]*mount.Info, error) {
+				infos, err := readMounts(path)
+				if path == "/host/proc/1/mountinfo" {
+					infos = append(infos, targetMountInfo, kubeletMountInfo)
+				}
+				return infos, err
+			}
+			if err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.sourceMountInfo, system); err != nil {
+				t.Fatal(err)
+			}
+			joined := strings.Join(f.events, "\n")
+			wantMount := "host: /usr/bin/mount -t " + fsType + " -o rw,nosuid,nodev,stripe=1024,prjquota /dev/rbd0 " + stagingMountInfo.Mountpoint
+			mountAt := strings.Index(joined, wantMount)
+			if mountAt < 0 {
+				t.Fatalf("missing staging remount with saved filesystem/options:\n%s", joined)
+			}
+			for _, path := range []string{targetMountInfo.Mountpoint, kubeletMountInfo.Mountpoint} {
+				bind := "host: /usr/bin/mount --bind " + stagingMountInfo.Mountpoint + " " + path
+				if at := strings.Index(joined, bind); at <= mountAt {
+					t.Fatalf("must restore staging before its dependent bind %s:\n%s", path, joined)
+				}
+			}
+			containerBind := "local: /usr/bin/mount --bind /host" + stagingMountInfo.Mountpoint + " /source"
+			if at := strings.Index(joined, containerBind); at <= mountAt {
+				t.Fatalf("must restore /source from the mounted staging filesystem:\n%s", joined)
+			}
+			if stagingMountInfo.VFSOptions != "rw,noquota,stripe=1024" {
+				t.Fatal("saved mount options must remain unchanged for rollback")
+			}
+		})
+	}
+}
+
+// Reject the wrong filesystem or directory at staging, even if it has quota flags.
+func TestVerifyQuotaMountChecksStagingIdentity(t *testing.T) {
+	for _, change := range []string{"device", "filesystem", "directory", "stacked"} {
+		t.Run(change, func(t *testing.T) {
+			savedMountInfo := quotaTestMount("/staging", "/")
+			restoredMountInfo := *savedMountInfo
+			restoredMountInfo.VFSOptions += ",prjquota"
+			mounts := []*mount.Info{&restoredMountInfo}
+			switch change {
+			case "device":
+				restoredMountInfo.Minor++
+			case "filesystem":
+				restoredMountInfo.FSType = "xfs"
+			case "directory":
+				restoredMountInfo.Root = "/var/lib/kubelet"
+			case "stacked":
+				mounts = append(mounts, &restoredMountInfo)
+			}
+			system := filesystemMountOps{readMounts: func(string) ([]*mount.Info, error) { return mounts, nil }}
+			if err := verifyQuotaMount("/host", savedMountInfo, system); err == nil {
+				t.Fatalf("must reject %s mismatch at staging", change)
 			}
 		})
 	}
@@ -432,12 +613,12 @@ func TestEnableFilesystemPoolQuotaFailures(t *testing.T) {
 		// Stop before unmounting host paths if the container source is missing.
 		{"source disappeared", func(f *filesystemQuotaFake) { f.localMounts = nil }, "cannot find mounter source", false, false},
 		// Reject multiple container mounts layered at the same source path.
-		{"stacked source", func(f *filesystemQuotaFake) { f.localMounts = append(f.localMounts, f.source) }, "stacked container mounts", false, false},
+		{"stacked source", func(f *filesystemQuotaFake) { f.localMounts = append(f.localMounts, f.sourceMountInfo) }, "stacked container mounts", false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFilesystemQuotaFake("ext4")
 			tc.configure(f)
-			err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.source, f.ops())
+			err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.sourceMountInfo, f.ops())
 			if err == nil || !strings.Contains(err.Error(), tc.wantError) {
 				t.Fatalf("got %v, want error containing %q", err, tc.wantError)
 			}
@@ -468,9 +649,9 @@ func TestEnableFilesystemPoolQuotaFailures(t *testing.T) {
 // The host filesystem must remain untouched during this partial container failure.
 func TestFilesystemQuotaPartialContainerUnmount(t *testing.T) {
 	f := newFilesystemQuotaFake("ext4")
-	child := quotaTestMount("/source/child", "/child")
-	child.ID, child.Parent = 3, f.source.ID
-	f.localMounts = append(f.localMounts, child)
+	childMountInfo := quotaTestMount("/source/child", "/child")
+	childMountInfo.ID, childMountInfo.Parent = 3, f.sourceMountInfo.ID
+	f.localMounts = append(f.localMounts, childMountInfo)
 	system := f.ops()
 	runLocal := system.runLocal
 	busy := errors.New("source still busy")
@@ -483,7 +664,7 @@ func TestFilesystemQuotaPartialContainerUnmount(t *testing.T) {
 		}
 		return nil
 	}
-	err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.source, system)
+	err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.sourceMountInfo, system)
 	if !errors.Is(err, busy) {
 		t.Fatalf("expected busy parent error, got %v", err)
 	}
@@ -521,7 +702,7 @@ func TestFilesystemQuotaPreservesSetupAndRestorationErrors(t *testing.T) {
 		}
 		return runLocal(command, args...)
 	}
-	err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.source, system)
+	err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.sourceMountInfo, system)
 	if !errors.Is(err, prepareErr) || !errors.Is(err, restoreErr) {
 		t.Fatalf("both preparation and restoration errors must survive: %v", err)
 	}
@@ -535,8 +716,8 @@ func TestEnableFilesystemPoolQuotaSkipsUnsupportedAndRoot(t *testing.T) {
 	for _, fsType := range []string{"nfs", "ceph", "ext4", "xfs"} {
 		t.Run(fsType, func(t *testing.T) {
 			f := newFilesystemQuotaFake(fsType)
-			f.hostMount.Mountpoint = "/"
-			if err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.source, f.ops()); err != nil {
+			f.hostMountInfo.Mountpoint = "/"
+			if err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.sourceMountInfo, f.ops()); err != nil {
 				t.Fatal(err)
 			}
 			if len(f.events) != 0 {
@@ -549,8 +730,8 @@ func TestEnableFilesystemPoolQuotaSkipsUnsupportedAndRoot(t *testing.T) {
 // Prevent concurrent preparation of the same device while allowing other devices and later retries.
 func TestFilesystemQuotaSetupLock(t *testing.T) {
 	host := t.TempDir()
-	source := quotaTestMount("/source", "/")
-	release, err := lockFilesystemQuotaSetup(host, source)
+	sourceMountInfo := quotaTestMount("/source", "/")
+	release, err := lockFilesystemQuotaSetup(host, sourceMountInfo)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -559,20 +740,20 @@ func TestFilesystemQuotaSetupLock(t *testing.T) {
 			release()
 		}
 	})
-	if unlock, err := lockFilesystemQuotaSetup(host, source); err == nil {
+	if unlock, err := lockFilesystemQuotaSetup(host, sourceMountInfo); err == nil {
 		unlock()
 		t.Fatal("a second setup must not acquire the same device lock")
 	}
-	other := *source
-	other.Minor++
-	unlockOther, err := lockFilesystemQuotaSetup(host, &other)
+	otherMountInfo := *sourceMountInfo
+	otherMountInfo.Minor++
+	unlockOther, err := lockFilesystemQuotaSetup(host, &otherMountInfo)
 	if err != nil {
 		t.Fatalf("independent filesystems should have independent locks: %v", err)
 	}
 	unlockOther()
 	release()
 	release = nil
-	unlockAgain, err := lockFilesystemQuotaSetup(host, source)
+	unlockAgain, err := lockFilesystemQuotaSetup(host, sourceMountInfo)
 	if err != nil {
 		t.Fatalf("lock must be reusable after setup: %v", err)
 	}
@@ -584,10 +765,10 @@ func TestQuotaMountOptionsNormalizeProjectFlags(t *testing.T) {
 	for _, fsType := range []string{"ext4", "xfs"} {
 		for _, options := range []string{"rw,noquota", "rw,pqnoenforce", "rw,prjquota", "rw,pquota", "rw,prjquota,pqnoenforce"} {
 			t.Run(fsType+"/"+options, func(t *testing.T) {
-				info := quotaTestMount("/stage", "/")
-				info.FSType = fsType
-				info.VFSOptions = options
-				normalized := quotaMountOptions(info, true)
+				mountInfo := quotaTestMount("/stage", "/")
+				mountInfo.FSType = fsType
+				mountInfo.VFSOptions = options
+				normalized := quotaMountOptions(mountInfo, true)
 				if strings.Count(normalized, "prjquota") != 1 {
 					t.Errorf("expected one project enforcement flag: %s", normalized)
 				}
@@ -608,12 +789,12 @@ func TestFilesystemQuotaSharedSource(t *testing.T) {
 		for _, failure := range []string{"", "source busy", "preparation failed"} {
 			t.Run(fsType+"/"+failure, func(t *testing.T) {
 				f := newFilesystemQuotaFake(fsType)
-				f.source.Optional = "shared:726"
+				f.sourceMountInfo.Optional = "shared:726"
 				f.failContainerUnmount = failure == "source busy"
 				f.failPrepare = failure == "preparation failed"
 				// Namespace checks fail for either filesystem when testing rollback.
 				f.hiddenMount = failure == "preparation failed"
-				err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.source, f.ops())
+				err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.sourceMountInfo, f.ops())
 				if (err != nil) != (failure != "") {
 					t.Fatalf("unexpected setup result: %v", err)
 				}
@@ -650,14 +831,14 @@ func TestQuotaUnmountParents(t *testing.T) {
 		{"missing parent", "", "", true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			parent := &mount.Info{ID: 1, Mountpoint: "/", Optional: tc.parentOptions}
-			child := &mount.Info{ID: 2, Parent: 1, Mountpoint: "/source", Optional: tc.childOptions}
-			all := []*mount.Info{parent, child}
+			parentMountInfo := &mount.Info{ID: 1, Mountpoint: "/", Optional: tc.parentOptions}
+			childMountInfo := &mount.Info{ID: 2, Parent: 1, Mountpoint: "/source", Optional: tc.childOptions}
+			all := []*mount.Info{parentMountInfo, childMountInfo}
 			if tc.missingParent {
 				all = all[1:]
 			}
 			f := newFilesystemQuotaFake("ext4")
-			err := isolateQuotaUnmountParents(all, []*mount.Info{child}, "/host", f.ops())
+			err := isolateQuotaUnmountParents(all, []*mount.Info{childMountInfo}, "/host", f.ops())
 			if (err != nil) != tc.missingParent {
 				t.Fatalf("unexpected parent isolation result: %v", err)
 			}
@@ -718,9 +899,9 @@ func TestFilesystemQuotaSharedContainerRoot(t *testing.T) {
 			t.Run(fmt.Sprintf("%s/busy=%t", fsType, busy), func(t *testing.T) {
 				f := newFilesystemQuotaFake(fsType)
 				f.rootPropagation = "shared:50"
-				f.source.Optional = "shared:727"
+				f.sourceMountInfo.Optional = "shared:727"
 				f.failContainerUnmount = busy
-				err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.source, f.ops())
+				err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.sourceMountInfo, f.ops())
 				if (err != nil) != busy {
 					t.Fatalf("unexpected setup result: %v", err)
 				}
@@ -745,11 +926,11 @@ func TestFilesystemQuotaSharedContainerRoot(t *testing.T) {
 func TestFilesystemQuotaNestedSharedParents(t *testing.T) {
 	f := newFilesystemQuotaFake("ext4")
 	f.rootPropagation = "shared:50"
-	f.source.Optional = "shared:727"
-	child := quotaTestMount("/source/child", "/child")
-	child.ID, child.Parent, child.Optional = 3, f.source.ID, "shared:728"
-	f.localMounts = append(f.localMounts, child)
-	if err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.source, f.ops()); err != nil {
+	f.sourceMountInfo.Optional = "shared:727"
+	childMountInfo := quotaTestMount("/source/child", "/child")
+	childMountInfo.ID, childMountInfo.Parent, childMountInfo.Optional = 3, f.sourceMountInfo.ID, "shared:728"
+	f.localMounts = append(f.localMounts, childMountInfo)
+	if err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.sourceMountInfo, f.ops()); err != nil {
 		t.Fatal(err)
 	}
 	joined := strings.Join(f.events, "\n")
@@ -759,7 +940,7 @@ func TestFilesystemQuotaNestedSharedParents(t *testing.T) {
 	if isolation < 0 || childUnmount <= isolation || parentUnmount <= childUnmount {
 		t.Fatalf("incorrect nested mount isolation/unmount order:\n%s", joined)
 	}
-	if child.Optional != "shared:728" || f.source.Optional != "shared:727" {
+	if childMountInfo.Optional != "shared:728" || f.sourceMountInfo.Optional != "shared:727" {
 		t.Fatal("isolation must not overwrite the saved propagation records")
 	}
 }
@@ -785,34 +966,6 @@ func TestHostQuotaCommandUsesHostProcessRoot(t *testing.T) {
 			}
 			if !errors.Is(err, sentinel) {
 				t.Fatalf("command failure must reach the caller: %v", err)
-			}
-		})
-	}
-}
-
-func TestFilesystemQuotaFindsHostTune2fs(t *testing.T) {
-	t.Setenv("PATH", "/container-tools:/opt/host-tools")
-	for _, commandPath := range []string{"/usr/sbin/tune2fs", "/usr/bin/tune2fs", "/sbin/tune2fs", "/bin/tune2fs", "/opt/host-tools/tune2fs", ""} {
-		t.Run(commandPath, func(t *testing.T) {
-			f := newFilesystemQuotaFake("ext4")
-			f.tune2fsPath = commandPath
-			err := enableFilesystemPoolQuotaWithOps("/source", "/host", f.source, f.ops())
-			joined := strings.Join(f.events, "\n")
-			if commandPath == "" {
-				if err == nil || !strings.Contains(err.Error(), "cannot find executable \"tune2fs\"") {
-					t.Fatalf("expected a missing executable error, got %v", err)
-				}
-				if strings.Contains(joined, "host: /usr/bin/umount ") || strings.Contains(joined, "local: /usr/bin/umount ") || !f.mounted || !f.unlocked {
-					t.Fatalf("missing tune2fs must leave mounts untouched and release the lock:\n%s", joined)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			want := "host: " + commandPath + " -O project,quota -Q prjquota /dev/rbd0"
-			if !strings.Contains(joined, want) {
-				t.Fatalf("expected the discovered host executable %q to run:\n%s", commandPath, joined)
 			}
 		})
 	}
