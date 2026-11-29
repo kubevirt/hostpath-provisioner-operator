@@ -380,7 +380,6 @@ func lockFilesystemQuotaSetup(hostPath string, source *mount.Info) (func(), erro
 // Keep host operations replaceable so the complete flow can be tested without mounting disks.
 type filesystemQuotaOps struct {
 	readMounts     func(string) ([]*mount.Info, error)
-	readDeviceUUID func(string) (string, error)
 	stat           func(string, *unix.Stat_t) error
 	runLocal       func(string, ...string) error
 	runHost        func(string, ...string) error
@@ -388,33 +387,25 @@ type filesystemQuotaOps struct {
 	checkUnmounted func() error
 }
 
-// Production operations read real mount tables and run host commands through
-// nsenter. Unit tests replace these functions without touching any real disks.
-func filesystemQuotaSystem(hostPath string, source *mount.Info) filesystemQuotaOps {
-	return filesystemQuotaOps{
+// Run quota setup with real host operations; unit tests use fake operations.
+// Mount plans are temporary and used only to restore paths detached by this call.
+func enableFilesystemPoolQuota(sourcePath, hostPath string, source *mount.Info) error {
+	return enableFilesystemPoolQuotaWithOps(sourcePath, hostPath, source, filesystemQuotaOps{
 		readMounts:     readQuotaMounts,
-		readDeviceUUID: func(device string) (string, error) { return readPoolDeviceUUID(hostPath, device) },
 		stat:           unix.Stat,
 		runLocal:       runQuotaCommand,
 		runHost:        hostQuotaCommand(hostPath, runQuotaCommand),
 		lock:           func() (func(), error) { return lockFilesystemQuotaSetup(hostPath, source) },
 		checkUnmounted: func() error { return quotaDeviceUnmounted(hostPath, source) },
-	}
+	})
 }
 
-// Keep the original mount layout, enable quotas, then retain the new quota
-// settings for any recovery needed by later iterations of the mounter loop.
-func enableFilesystemPoolQuota(sourcePath, targetPath, hostPath string, source *mount.Info) error {
-	system := filesystemQuotaSystem(hostPath, source)
-	// Save the original layout before quota setup can remove any mounts.
-	if err := rememberedPoolMounts.capture(sourcePath, targetPath, hostPath, source, true, system); err != nil {
-		return err
-	}
-	if err := enableFilesystemPoolQuotaWithOps(sourcePath, hostPath, source, system); err != nil {
-		return err
-	}
-	rememberedPoolMounts.enableQuota()
-	return nil
+// Rdev identifies the block device itself; Dev would identify the filesystem
+// containing the device node, which is usually /dev and is not the pool.
+func matchesPoolDevice(deviceInfo *unix.Stat_t, source *mount.Info) bool {
+	return deviceInfo.Mode&unix.S_IFMT == unix.S_IFBLK &&
+		int(unix.Major(uint64(deviceInfo.Rdev))) == source.Major &&
+		int(unix.Minor(uint64(deviceInfo.Rdev))) == source.Minor
 }
 
 // Check device identity, host tools, and namespace visibility before removing any mounts.
