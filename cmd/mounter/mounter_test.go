@@ -16,6 +16,7 @@ limitations under the License.
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -27,6 +28,74 @@ import (
 	ginkgo "github.com/onsi/ginkgo/v2"
 	gomega "github.com/onsi/gomega"
 )
+
+// Remove all stacked layers, leave the parent mounted, and stop immediately on errors.
+func TestUnmountTargetLayers(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		layers        int
+		lookupErrorAt int
+		emptyResult   bool
+		multiple      bool
+		failUnmount   bool
+		want          bool
+		wantUnmounts  int
+	}{
+		{name: "already unmounted", want: true},
+		{name: "one layer", layers: 1, want: true, wantUnmounts: 1},
+		{name: "five layers", layers: 5, want: true, wantUnmounts: 5},
+		{name: "lookup failed", layers: 3, lookupErrorAt: 1},
+		{name: "recheck failed", layers: 3, lookupErrorAt: 2, wantUnmounts: 1},
+		{name: "unmount failed", layers: 3, failUnmount: true, wantUnmounts: 1},
+		{name: "empty lookup", emptyResult: true},
+		{name: "ambiguous lookup", multiple: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originalFind, originalUnmount := findMntByVolume, unmountPathCommand
+			t.Cleanup(func() { findMntByVolume, unmountPathCommand = originalFind, originalUnmount })
+			const target = "/var/hpvolumes/csi/"
+			remaining, lookups, unmounts := tc.layers, 0, 0
+			findMntByVolume = func(path string) ([]byte, error) {
+				if path != target {
+					t.Fatalf("lookup path=%q, want %q", path, target)
+				}
+				lookups++
+				if lookups == tc.lookupErrorAt {
+					return nil, errors.New("lookup failed")
+				}
+				mountpoint := "/var/hpvolumes"
+				if remaining > 0 {
+					mountpoint = "/var/hpvolumes/csi"
+				}
+				mounts := []FindmntInfo{{Target: mountpoint}}
+				if tc.emptyResult {
+					mounts = nil
+				}
+				if tc.multiple {
+					mounts = append(mounts, FindmntInfo{Target: mountpoint})
+				}
+				return json.Marshal(FileSystems{Filesystems: mounts})
+			}
+			unmountPathCommand = func(path string) ([]byte, error) {
+				unmounts++
+				if path != target || remaining == 0 {
+					t.Fatalf("must only unmount target layers: path=%q remaining=%d", path, remaining)
+				}
+				if tc.failUnmount {
+					return []byte("busy"), errors.New("unmount failed")
+				}
+				remaining--
+				return nil, nil
+			}
+			if got := unmountTargetLayers(target); got != tc.want || unmounts != tc.wantUnmounts {
+				t.Fatalf("result=%t unmounts=%d, want %t and %d", got, unmounts, tc.want, tc.wantUnmounts)
+			}
+			if tc.want && lookups != tc.layers+1 {
+				t.Fatalf("lookups=%d, want %d including final confirmation", lookups, tc.layers+1)
+			}
+		})
+	}
+}
 
 // Format only blank devices. Existing XFS needs no preparation, while ext4 uses tune2fs.
 func TestPrepareBlockDeviceFilesystemFindsTune2fs(t *testing.T) {
