@@ -30,13 +30,12 @@ import (
 
 	mount "github.com/moby/sys/mountinfo"
 	"github.com/pkg/errors"
+	"golang.org/x/sys/unix"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 )
 
-const (
-	rhcosPrefix = "/ostree/deploy/rhcos"
-)
+const rhcosPrefix = "/ostree/deploy/rhcos"
 
 var (
 	log = logf.Log.WithName("mounter")
@@ -55,8 +54,9 @@ var (
 		return exec.Command("/usr/bin/mount", "-o", "bind", source, target).CombinedOutput()
 	}
 
-	mountDeviceCommand = func(source, target string) ([]byte, error) {
-		return exec.Command("/usr/bin/mount", source, target).CombinedOutput()
+	mountDeviceCommandWithFlags = func(source, target string, flags ...string) ([]byte, error) {
+		args := append(flags, source, target)
+		return exec.Command("/usr/bin/mount", args...).CombinedOutput()
 	}
 
 	unmountPathCommand = func(target string) ([]byte, error) {
@@ -74,7 +74,35 @@ var (
 	createXfs = func(source string) ([]byte, error) {
 		return exec.Command("/usr/sbin/mkfs.xfs", source).CombinedOutput()
 	}
+
+	// Both pool modes enable the same ext4 features. The caller supplies the
+	// resolved executable and runner for its host execution environment.
+	tune2fsCommand = func(tune2fsPath, source string, run func(string, ...string) error) error {
+		return run(tune2fsPath, "-O", "project,quota", "-Q", "prjquota", source)
+	}
 )
+
+// Search PATH and standard system directories, including sbin when the
+// container's restricted PATH is inherited after entering the host root.
+// The caller checks executability in the namespace where the command will run.
+func findCommandPath(command string, checkExecutable func(string) error) (string, error) {
+	directories := append(filepath.SplitList(os.Getenv("PATH")), "/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
+	seen := map[string]bool{}
+	for _, directory := range directories {
+		if !filepath.IsAbs(directory) {
+			continue
+		}
+		path := filepath.Join(directory, command)
+		if seen[path] {
+			continue
+		}
+		seen[path] = true
+		if err := checkExecutable(path); err == nil {
+			return path, nil
+		}
+	}
+	return "", fmt.Errorf("cannot find executable %q in PATH or standard system directories", command)
+}
 
 // DeviceInfo returns device information returned by lsblk
 type DeviceInfo struct {
@@ -140,32 +168,50 @@ func main() {
 
 	printVersion()
 
-	if unmount {
-		for {
-			if !unmountPath(targetPath, hostPath) {
-				time.Sleep(time.Second)
-			} else {
-				return
-			}
-		}
-	} else {
-		i := 0
-		for {
-			isBlock, err := isBlockDevice(sourcePath)
-			if err != nil {
-				panic(err)
-			}
+	log.Info("Mounter starting",
+		"sourcePath", sourcePath,
+		"targetPath", targetPath,
+		"hostPath", hostPath,
+		"unmount", unmount,
+	)
 
-			if !isBlock {
-				mountFileSystemVolume(sourcePath, targetPath, hostPath)
-			} else {
-				mountBlockVolume(sourcePath, targetPath, hostPath)
-			}
+	if unmount {
+		for !unmountPath(targetPath, hostPath) {
 			time.Sleep(time.Second)
-			i++
-			if i%100 == 0 {
-				log.Info("Slept 100 seconds")
-			}
+		}
+		// Exit only after unmounting is confirmed; never enter the mounting loop.
+		return
+	}
+
+	// Discover the volume mode once: quota preparation may detach /source later.
+	isBlock, err := isBlockDevice(sourcePath)
+	if err != nil {
+		panic(err)
+	}
+	var filesystemMountInfo, stagingMountInfo *mount.Info
+	if !isBlock {
+		// Save the device or NFS path before /source can disappear.
+		// Use it again if the target and kubelet bind are unmounted later.
+		filesystemMountInfo, stagingMountInfo, err = discoverFilesystemMounts(sourcePath, hostPath)
+		if err != nil {
+			panic(err)
+		}
+		// Prepare ext4/XFS quotas once, before entering the mount checks below.
+		if err := enableFilesystemPoolQuota(sourcePath, hostPath, filesystemMountInfo); err != nil {
+			panic(err)
+		}
+	}
+	i := 0
+	for {
+		if !isBlock {
+			ensureFilesystemPoolMounted(sourcePath, targetPath, hostPath, filesystemMountInfo, stagingMountInfo)
+		} else {
+			mountBlockVolume(sourcePath, targetPath, hostPath)
+		}
+		time.Sleep(time.Second)
+		i++
+		if i%100 == 0 {
+			log.Info("Slept 100 seconds")
 		}
 	}
 }
@@ -181,56 +227,194 @@ func unmountPath(targetPath, hostPath string) bool {
 			panic(err)
 		}
 	}()
-	beforeUnmountInfos, err := lookupFindmntInfoByVolume(targetPath)
-	if err != nil {
-		log.Error(err, "unable to determine volume info", "path", targetPath)
-	}
-	out, err := unmountPathCommand(targetPath)
-	if err != nil {
-		log.Error(err, "unable to determine filesystem type on device")
-		log.Info("Output", "out", string(out))
-	}
-	afterUnmountInfos, err := lookupFindmntInfoByVolume(targetPath)
-	if err != nil {
-		log.Error(err, "unable to determine volume info", "path", targetPath)
-	}
-	return beforeUnmountInfos[0].GetSourcePath() == afterUnmountInfos[0].GetSourcePath()
+
+	return unmountTargetLayers(targetPath)
 }
 
-func mountFileSystemVolume(sourcePath, targetPath, hostPath string) {
-	// The host sees the same directory identity after chroot.
-	sourceInfo, err := os.Stat(sourcePath)
-	if err != nil {
-		log.Error(err, "failed to stat source mount", "sourcePath", sourcePath)
-		return
-	}
-	// get mounts within the container
-	mountf, err := os.Open("/proc/1/mountinfo")
-	if err != nil {
-		panic(err)
-	}
-	defer mountf.Close()
+// Remove every mount stacked at targetPath. A failed lookup or unmount lets
+// the caller retry; a parent mount means the target is fully unmounted.
+func unmountTargetLayers(targetPath string) bool {
+	for {
+		// findmnt -T returns the containing filesystem even after the target is unmounted.
+		mounts, err := lookupFindmntInfoByVolume(targetPath)
+		if err != nil {
+			log.Error(err, "failed to determine whether target is mounted", "path", targetPath)
+			return false
+		}
+		if len(mounts) != 1 {
+			log.Error(fmt.Errorf("expected one mount entry, got %d", len(mounts)),
+				"unable to determine whether target is mounted", "path", targetPath)
+			return false
+		}
+		if filepath.Clean(mounts[0].Target) != filepath.Clean(targetPath) {
+			log.Info("Target is fully unmounted", "targetPath", targetPath)
+			return true
+		}
 
-	sourceMounts, err := mount.GetMountsFromReader(mountf, mount.SingleEntryFilter(sourcePath))
-	if err != nil {
-		log.Error(err, "failed to get source mount", "sourcePath", sourcePath)
-		return
+		log.Info("Attempting to unmount target layer", "targetPath", targetPath)
+		out, err := unmountPathCommand(targetPath)
+		if err != nil {
+			log.Error(err, "failed to unmount target", "path", targetPath, "output", string(out))
+			return false
+		}
+		// The next lookup checks whether another layer was exposed at this same path.
 	}
-	if len(sourceMounts) == 0 {
-		log.Info("no mount point entries at sourcePath", "sourcePath", sourcePath)
-		return
-	}
+}
 
-	bindMountPathOnHost(sourceMounts[0], sourceInfo, targetPath, hostPath)
+// Use the device or NFS export for a whole filesystem.
+// A local subdirectory needs a bind so we do not expose the rest of the disk.
+func filesystemMountSource(sourceMountInfo *mount.Info) (string, bool) {
+	if sourceMountInfo.FSType == "nfs" || sourceMountInfo.FSType == "nfs4" {
+		// Root tells us which directory inside the NFS export this mount exposes.
+		export := strings.TrimRight(sourceMountInfo.Source, "/")
+		if directory := strings.Trim(sourceMountInfo.Root, "/"); directory != "" {
+			export += "/" + directory
+		} else if strings.HasSuffix(export, ":") {
+			export += "/"
+		}
+		return export, true
+	}
+	device := strings.TrimPrefix(sourceMountInfo.Source, rhcosPrefix)
+	return device, sourceMountInfo.Root == "/" && filepath.IsAbs(device)
+}
+
+// Save the storage behind /source and its CSI staging mount before changing any mounts.
+func discoverFilesystemMounts(sourcePath, hostPath string) (*mount.Info, *mount.Info, error) {
+	mounts, err := readQuotaMounts("/proc/self/mountinfo")
+	if err != nil {
+		return nil, nil, err
+	}
+	var sourceMountInfo *mount.Info
+	for _, mountInfo := range mounts {
+		if mountInfo.Mountpoint == filepath.Clean(sourcePath) {
+			sourceMountInfo = mountInfo
+			break
+		}
+	}
+	if sourceMountInfo == nil {
+		return nil, nil, fmt.Errorf("cannot find pool source mount %s", sourcePath)
+	}
+	hostMounts, err := readQuotaMounts(filepath.Join(hostPath, "proc/1/mountinfo"))
+	if err != nil {
+		return nil, nil, err
+	}
+	stagingMountInfo, err := findCSIStagingMount(hostMounts, sourceMountInfo)
+	if err != nil {
+		return nil, nil, err
+	}
+	mountSource, _ := filesystemMountSource(sourceMountInfo)
+	log.Info("Located filesystem pool source for subsequent mounts", "source", mountSource, "filesystem", sourceMountInfo.FSType)
+	if stagingMountInfo != nil {
+		log.Info("Saved CSI staging mount for recovery", "stagingPath", stagingMountInfo.Mountpoint, "source", stagingMountInfo.Source, "filesystem", stagingMountInfo.FSType,
+			"options", stagingMountInfo.Options, "superOptions", stagingMountInfo.VFSOptions)
+	}
+	return sourceMountInfo, stagingMountInfo, nil
+}
+
+// Check staging and the pool target on each loop. A failed staging repair must
+// not prevent us from mounting the pool target; both are retried on the next loop.
+func ensureFilesystemPoolMounted(sourcePath, targetPath, hostPath string, sourceMountInfo, stagingMountInfo *mount.Info) {
+	if stagingMountInfo != nil {
+		if err := mountFilesystemTarget(stagingMountInfo, stagingMountInfo.Mountpoint, hostPath, filesystemMountSystem(hostPath, stagingMountInfo)); err != nil {
+			log.Error(err, "failed to restore CSI staging mount; will retry", "stagingPath", stagingMountInfo.Mountpoint)
+		}
+	}
+	if err := mountFileSystemVolume(sourcePath, targetPath, hostPath, sourceMountInfo); err != nil {
+		log.Error(err, "failed to mount filesystem pool; will retry", "targetPath", targetPath)
+	}
+}
+
+func mountFileSystemVolume(sourcePath, targetPath, hostPath string, sourceMountInfo *mount.Info) error {
+	if _, direct := filesystemMountSource(sourceMountInfo); !direct {
+		// Bind only this directory, rather than mounting the whole disk.
+		sourceInfo, err := os.Stat(sourcePath)
+		if err != nil {
+			return err
+		}
+		bindMountPathOnHost(sourceMountInfo, sourceInfo, targetPath, hostPath)
+		return nil
+	}
+	return mountFilesystemTarget(sourceMountInfo, targetPath, hostPath, filesystemMountSystem(hostPath, sourceMountInfo))
+}
+
+// Mount the device or NFS export at the target using its original settings.
+// If the target is already mounted, check that it belongs to this pool.
+func mountFilesystemTarget(sourceMountInfo *mount.Info, targetPath, hostPath string, system filesystemMountOps) error {
+	mountSource, direct := filesystemMountSource(sourceMountInfo)
+	if !direct {
+		return fmt.Errorf("filesystem source %s requires a directory bind", sourceMountInfo.Source)
+	}
+	network := sourceMountInfo.FSType == "nfs" || sourceMountInfo.FSType == "nfs4"
+	// Only one mounter may check and mount this filesystem at a time.
+	unlock, err := system.lock()
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	mounts, err := system.readMounts(filepath.Join(hostPath, "proc/1/mountinfo"))
+	if err != nil {
+		return err
+	}
+	// Do not mount the node's root disk as a whole storage pool.
+	for _, mountInfo := range mounts {
+		if !network && mountInfo.Mountpoint == "/" && mountInfo.Major == sourceMountInfo.Major && mountInfo.Minor == sourceMountInfo.Minor {
+			return fmt.Errorf("refusing to mount the node root device as a whole filesystem pool")
+		}
+	}
+	var targetMountInfo *mount.Info
+	// Check the target itself. A mount on its parent does not count.
+	for _, mountInfo := range mounts {
+		if filepath.Clean(mountInfo.Mountpoint) != filepath.Clean(targetPath) {
+			continue
+		}
+		if targetMountInfo != nil {
+			return fmt.Errorf("target %s has stacked mounts; refusing to replace them", targetPath)
+		}
+		targetMountInfo = mountInfo
+	}
+	// Leave the correct mount alone. Return an error if another filesystem is here.
+	if targetMountInfo != nil {
+		sameSource := targetMountInfo.Major == sourceMountInfo.Major && targetMountInfo.Minor == sourceMountInfo.Minor && targetMountInfo.Root == "/"
+		if network {
+			// NFS device numbers can change, so compare the server and export path.
+			targetSource, _ := filesystemMountSource(targetMountInfo)
+			sameSource = targetSource == mountSource
+		}
+		if !sameSource || targetMountInfo.FSType != sourceMountInfo.FSType {
+			return fmt.Errorf("target %s already mounts a different filesystem or directory", targetPath)
+		}
+		if supportsProjectQuota(sourceMountInfo.FSType) && !quotaEnabled(targetMountInfo) {
+			return fmt.Errorf("target %s is mounted without project quota enforcement", targetPath)
+		}
+		return nil
+	}
+	// Before mounting a local device, check that it still matches the saved device number.
+	if !network {
+		var deviceInfo unix.Stat_t
+		if err := system.stat(filepath.Join(hostPath, mountSource), &deviceInfo); err != nil {
+			return err
+		}
+		if !matchesPoolDevice(&deviceInfo, sourceMountInfo) {
+			return fmt.Errorf("pool device %s does not match its source mount", sourceMountInfo.Source)
+		}
+	}
+	if err := system.runHost("/usr/bin/mkdir", "-p", "--", targetPath); err != nil {
+		return err
+	}
+	// Keep the existing data and mount settings. Add prjquota only for ext4 and XFS.
+	options := quotaMountOptions(sourceMountInfo, supportsProjectQuota(sourceMountInfo.FSType))
+	log.Info("Mounting filesystem pool source at node target", "source", mountSource, "targetPath", targetPath, "filesystem", sourceMountInfo.FSType, "options", options)
+	return system.runHost("/usr/bin/mount", "-t", sourceMountInfo.FSType, "-o", options, mountSource, targetPath)
 }
 
 func mountBlockVolume(sourcePath, targetPath, hostPath string) {
+	log.V(3).Info("Checking block pool mount", "targetPath", targetPath, "sourcePath", sourcePath)
 	deviceInfos, err := lookupDeviceInfoByVolume(sourcePath)
 	if err != nil {
 		panic(err)
 	}
 	if len(deviceInfos) > 1 {
-		log.Info("Multiple device infos found")
+		panic(fmt.Errorf("Multiple device infos found"))
 	} else if len(deviceInfos) == 0 {
 		log.Info("No device info found")
 		panic("No device infos found")
@@ -246,24 +430,53 @@ func mountBlockVolume(sourcePath, targetPath, hostPath string) {
 		}
 	}()
 
-	// Check if filesystem exists on device
-	out, err := fsTypeCommand(deviceInfos[0].GetSourceDevice())
+	devicePath := deviceInfos[0].GetSourceDevice()
+	mountIfNotMounted(targetPath, hostPath, devicePath)
+}
+
+// prepareBlockDeviceFilesystem detects or creates the filesystem on devicePath
+// and prepares ext4 for project quotas before the device is mounted.
+func prepareBlockDeviceFilesystem(devicePath string) error {
+	// Check if a filesystem already exists on the device.
+	out, err := fsTypeCommand(devicePath)
 	if err != nil {
-		log.Error(err, "unable to determine filesystem type on device")
-		log.Info("Output", "out", string(out))
+		log.Error(err, "unable to determine filesystem type on device", "devicePath", devicePath)
+		log.Info("Filesystem type command output", "output", string(out))
 	}
+	fsType := strings.TrimSpace(string(out))
 	if len(out) == 0 {
-		out, err := createXfs(deviceInfos[0].GetSourceDevice())
-		log.Info("Output", "out", string(out))
+		log.Info("Creating XFS filesystem on device", "devicePath", devicePath)
+		out, err := createXfs(devicePath)
 		if err != nil {
-			panic(err)
+			return fmt.Errorf("failed to create XFS filesystem on %s: %w (output: %q)", devicePath, err, out)
 		}
+		log.Info("Created XFS filesystem", "output", string(out))
+		return nil
 	}
-	mountIfNotMounted(targetPath, hostPath, deviceInfos[0].GetSourceDevice())
+
+	switch fsType {
+	case "xfs":
+		// Existing XFS needs no on-disk preparation; the caller mounts it with prjquota.
+		log.Info("Existing XFS filesystem is ready for quota-enabled mount", "devicePath", devicePath)
+	case "ext4":
+		// Prepare ext4 quota support on the block device before mounting.
+		tune2fsPath, err := findCommandPath("tune2fs", func(path string) error {
+			_, err := exec.LookPath(path)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if err := tune2fsCommand(tune2fsPath, devicePath, runQuotaCommand); err != nil {
+			return fmt.Errorf("failed to prepare ext4 for project quotas on %s: %w", devicePath, err)
+		}
+		log.Info("Prepared ext4 for project quotas", "devicePath", devicePath)
+	}
+	return nil
 }
 
 // performs a bindmount on the host if one is needed
-func bindMountPathOnHost(sourceMount *mount.Info, sourceInfo os.FileInfo, targetPath, hostPath string) {
+func bindMountPathOnHost(sourceMountInfo *mount.Info, sourceInfo os.FileInfo, targetPath, hostPath string) {
 	exit, err := chroot(hostPath)
 	if err != nil {
 		panic(err)
@@ -283,11 +496,11 @@ func bindMountPathOnHost(sourceMount *mount.Info, sourceInfo os.FileInfo, target
 	}
 	defer hostMountf.Close()
 
-	major, minor := sourceMount.Major, sourceMount.Minor
+	major, minor := sourceMountInfo.Major, sourceMountInfo.Minor
 
 	// filter out any mounts that aren't associated with the source device
-	hostMounts, err := mount.GetMountsFromReader(hostMountf, func(m *mount.Info) (skip, stop bool) {
-		return m.Major != major || m.Minor != minor, false
+	hostMounts, err := mount.GetMountsFromReader(hostMountf, func(mountInfo *mount.Info) (skip, stop bool) {
+		return mountInfo.Major != major || mountInfo.Minor != minor, false
 	})
 	if err != nil {
 		log.Error(err, "unable to read host mountinfo")
@@ -317,8 +530,8 @@ func bindMountPathOnHost(sourceMount *mount.Info, sourceInfo os.FileInfo, target
 // empty path if targetPath already mounts it. Some filesystems, such as NFS,
 // report Root="/" for subdirectory mounts, so compare directory identity instead.
 func selectBindSource(sourceInfo os.FileInfo, hostMounts []*mount.Info, targetPath string, stat func(string) (os.FileInfo, error)) (string, error) {
-	for _, m := range hostMounts {
-		if m.Mountpoint != targetPath {
+	for _, mountInfo := range hostMounts {
+		if mountInfo.Mountpoint != targetPath {
 			continue
 		}
 		info, err := stat(targetPath)
@@ -330,13 +543,13 @@ func selectBindSource(sourceInfo os.FileInfo, hostMounts []*mount.Info, targetPa
 		}
 		return "", nil
 	}
-	for _, m := range hostMounts {
-		if !strings.HasPrefix(m.Mountpoint, "/var/lib/kubelet/pods/") {
+	for _, mountInfo := range hostMounts {
+		if !strings.HasPrefix(mountInfo.Mountpoint, "/var/lib/kubelet/pods/") {
 			continue
 		}
 		// A mount that cannot be checked, such as a stale consumer volume, is not the source.
-		if info, err := stat(m.Mountpoint); err == nil && os.SameFile(sourceInfo, info) {
-			return m.Mountpoint, nil
+		if info, err := stat(mountInfo.Mountpoint); err == nil && os.SameFile(sourceInfo, info) {
+			return mountInfo.Mountpoint, nil
 		}
 	}
 	return "", fmt.Errorf("unable to find kubelet pod mount for filesystem")
@@ -395,7 +608,13 @@ func mountIfNotMounted(targetPath, hostPath, hostMountPath string) {
 			log.Info("Output", "out", string(out))
 		} else if pathInfo.Mode()&os.ModeDevice > 0 {
 			log.Info("Mounting device", "path", hostMountPath)
-			out, err := mountDeviceCommand(hostMountPath, targetPath)
+			// Filesystem setup can be destructive or expensive, so only do it
+			// when this path is actually about to be mounted.
+			if err := prepareBlockDeviceFilesystem(hostMountPath); err != nil {
+				panic(err)
+			}
+			// Block pools enable project quotas explicitly; the command helper adds no defaults.
+			out, err := mountDeviceCommandWithFlags(hostMountPath, targetPath, "-o", "prjquota")
 			if err != nil {
 				log.Error(err, "failed to mount device to path on host.")
 			}
