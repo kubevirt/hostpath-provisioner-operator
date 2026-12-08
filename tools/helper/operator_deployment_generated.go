@@ -20,6 +20,7 @@ spec:
         openshift.io/required-scc: restricted-v2
       labels:
         name: hostpath-provisioner-operator
+        np.kubevirt.io/allow-access-cluster-services: "true"
         prometheus.hostpathprovisioner.kubevirt.io: "true"
     spec:
       containers:
@@ -93,6 +94,7 @@ spec:
           capabilities:
             drop:
             - ALL
+          readOnlyRootFilesystem: true
           runAsNonRoot: true
           seccompProfile:
             type: RuntimeDefault
