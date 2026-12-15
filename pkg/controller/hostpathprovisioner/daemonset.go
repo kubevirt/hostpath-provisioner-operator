@@ -480,6 +480,8 @@ func (r *ReconcileHostPathProvisioner) createCSIDaemonSetObject(cr *hostpathprov
 	biDirectional := corev1.MountPropagationBidirectional
 	labels := util.GetRecommendedLabels()
 	labels[PrometheusLabelKey] = PrometheusLabelValue
+	// Add NetworkPolicy label
+	labels[util.AllowAccessClusterServicesNPLabel] = "true"
 	tlsArgs := cryptopolicy.ResolveTLSArgs(r.client)
 	ds := &appsv1.DaemonSet{
 		TypeMeta: metav1.TypeMeta{
