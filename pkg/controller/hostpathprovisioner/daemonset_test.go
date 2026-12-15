@@ -34,6 +34,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	hppv1 "kubevirt.io/hostpath-provisioner-operator/pkg/apis/hostpathprovisioner/v1beta1"
+	"kubevirt.io/hostpath-provisioner-operator/pkg/util"
 	"kubevirt.io/hostpath-provisioner-operator/version"
 )
 
@@ -281,6 +282,24 @@ var _ = ginkgo.Describe("Controller reconcile loop", func() {
 			gomega.Expect(container.SecurityContext).NotTo(gomega.BeNil())
 			gomega.Expect(container.SecurityContext.RunAsUser).NotTo(gomega.BeNil())
 			gomega.Expect(*container.SecurityContext.RunAsUser).To(gomega.Equal(int64(0)))
+		},
+			ginkgo.Entry("legacyCr", createLegacyCr()),
+			ginkgo.Entry("legacyStoragePoolCr", createLegacyStoragePoolCr()),
+			ginkgo.Entry("storagePoolCr", createStoragePoolWithTemplateCr()),
+		)
+
+		ginkgo.DescribeTable("CSI DaemonSet pods should have the cluster services network policy label", func(cr *hppv1.HostPathProvisioner) {
+			_, _, cl := createDeployedCr(cr)
+			ds := &appsv1.DaemonSet{}
+			dsNN := types.NamespacedName{
+				Name:      fmt.Sprintf("%s-csi", MultiPurposeHostPathProvisionerName),
+				Namespace: testNamespace,
+			}
+			gomega.Expect(cl.Get(context.TODO(), dsNN, ds)).To(gomega.Succeed())
+
+			gomega.Expect(ds.Spec.Template.Labels).To(gomega.HaveKeyWithValue(util.AllowAccessClusterServicesNPLabel, "true"))
+			// The selector is immutable and must not pick up the label
+			gomega.Expect(ds.Spec.Selector.MatchLabels).NotTo(gomega.HaveKey(util.AllowAccessClusterServicesNPLabel))
 		},
 			ginkgo.Entry("legacyCr", createLegacyCr()),
 			ginkgo.Entry("legacyStoragePoolCr", createLegacyStoragePoolCr()),
