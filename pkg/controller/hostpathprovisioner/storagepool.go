@@ -125,7 +125,7 @@ func (r *ReconcileHostPathProvisioner) reconcileStoragePools(logger logr.Logger,
 
 func (r *ReconcileHostPathProvisioner) getStoragePoolForDeployment(cr *hostpathprovisionerv1.HostPathProvisioner, deployment *appsv1.Deployment) *hostpathprovisionerv1.StoragePool {
 	for _, storagePool := range cr.Spec.StoragePools {
-		if strings.HasPrefix(deployment.GetName(), fmt.Sprintf("hpp-pool-%s", storagePool.Name)) {
+		if deployment.GetLabels()[storagePoolLabelKey] == getResourceNameWithMaxLength(storagePool.Name, "hpp", maxNameLength) {
 			return &storagePool
 		}
 	}

@@ -164,6 +164,49 @@ var _ = ginkgo.Describe("Controller reconcile loop", func() {
 			gomega.Expect(jobList.Items[0].Spec.Template.Spec.Containers[0].SecurityContext.Privileged).To(gomega.Equal(pointer.Bool(true)))
 		})
 
+		ginkgo.It("Should not create cleanup jobs for a storage pool that stays, if a pool that starts with its name is removed", func() {
+			cr, r, cl := createDeployedCr(createStoragePoolsWithSameNamePrefixCr())
+			scaleClusterNodesAndDsUp(1, 1, cr, r, cl)
+			gomega.Expect(listDeploymentNames(cr, cl)).To(gomega.ConsistOf("hpp-pool-local-node1", "hpp-pool-local-fast-node1"))
+
+			ginkgo.By("Removing the local-fast storage pool from the CR")
+			err := cl.Get(context.TODO(), client.ObjectKeyFromObject(cr), cr)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			cr.Spec.StoragePools = cr.Spec.StoragePools[:1]
+			err = cl.Update(context.TODO(), cr)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+			req := reconcile.Request{
+				NamespacedName: types.NamespacedName{
+					Name:      "test-name",
+					Namespace: testNamespace,
+				},
+			}
+			_, err = r.Reconcile(context.TODO(), req)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+			gomega.Expect(listDeploymentNames(cr, cl)).To(gomega.ConsistOf("hpp-pool-local-node1"))
+			gomega.Expect(listCleanupJobNames(cl)).To(gomega.BeEmpty())
+		})
+
+		ginkgo.It("Should create a cleanup job for each storage pool, if a node no longer runs the csi daemonset", func() {
+			cr, r, cl := createDeployedCr(createStoragePoolsWithSameNamePrefixCr())
+			scaleClusterNodesAndDsUp(1, 2, cr, r, cl)
+
+			ginkgo.By("Deleting the csi pod of node2")
+			deleteCsiDsPods(2, 2, nil, cl)
+			req := reconcile.Request{
+				NamespacedName: types.NamespacedName{
+					Name:      "test-name",
+					Namespace: testNamespace,
+				},
+			}
+			_, err := r.Reconcile(context.TODO(), req)
+			gomega.Expect(err).ToNot(gomega.HaveOccurred())
+
+			gomega.Expect(listDeploymentNames(cr, cl)).To(gomega.ConsistOf("hpp-pool-local-node1", "hpp-pool-local-fast-node1"))
+			gomega.Expect(listCleanupJobNames(cl)).To(gomega.ConsistOf("cleanup-pool-local-node2", "cleanup-pool-local-fast-node2"))
+		})
+
 		ginkgo.It("Should not panic when node is deleted before cleanup", func() {
 			cr, r, cl := createDeployedCr(createStoragePoolWithTemplateCr())
 			scaleClusterNodesAndDsUp(1, 1, cr, r, cl)
@@ -446,6 +489,41 @@ func verifyOverlayStorageClass(cr *hppv1.HostPathProvisioner, cl client.Client) 
 
 	_, exists := foundSc.Parameters["overlayCSI"]
 	gomega.Expect(exists).To(gomega.BeTrue())
+}
+
+func createStoragePoolsWithSameNamePrefixCr() *hppv1.HostPathProvisioner {
+	cr := createStoragePoolWithTemplateCr()
+	storagePool := cr.Spec.StoragePools[0].DeepCopy()
+	storagePool.Name = "local-fast"
+	storagePool.Path = "/tmp/test-fast"
+	cr.Spec.StoragePools = append(cr.Spec.StoragePools, *storagePool)
+	return cr
+}
+
+func listDeploymentNames(cr *hppv1.HostPathProvisioner, cl client.Client) []string {
+	deploymentList := &appsv1.DeploymentList{}
+	err := cl.List(context.TODO(), deploymentList, &client.ListOptions{
+		Namespace: testNamespace,
+	})
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	names := make([]string, 0)
+	for _, deployment := range deploymentList.Items {
+		if metav1.IsControlledBy(&deployment, cr) {
+			names = append(names, deployment.Name)
+		}
+	}
+	return names
+}
+
+func listCleanupJobNames(cl client.Client) []string {
+	jobList := &batchv1.JobList{}
+	err := cl.List(context.TODO(), jobList)
+	gomega.Expect(err).ToNot(gomega.HaveOccurred())
+	names := make([]string, 0)
+	for _, job := range jobList.Items {
+		names = append(names, job.Name)
+	}
+	return names
 }
 
 func addNodesToCluster(start, end int, cl client.Client) {
